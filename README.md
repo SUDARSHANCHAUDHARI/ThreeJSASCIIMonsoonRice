@@ -23,8 +23,8 @@ The sky, the hills, the terraces and the rain are drawn into a small off-screen 
 - Lightning bolts with a fork, a double flash and a bright sky.
 - A sala hut with a flickering lamp and three palms swaying in the wind.
 - Click anywhere to strike lightning at that spot.
-- Keyboard shortcuts: `R` heavy or light rain, `L` lightning, `Space` pause, `S` screenshot.
-- A plain message instead of a blank screen when WebGL is not available.
+- Keyboard shortcuts: `R` heavy or light rain, `L` lightning, `Space` pause, `S` screenshot. Shortcuts with Cmd, Ctrl or Alt are left to the browser.
+- A plain message instead of a blank screen when WebGL 2 is not available or three.js cannot be loaded.
 
 ## Usage
 
