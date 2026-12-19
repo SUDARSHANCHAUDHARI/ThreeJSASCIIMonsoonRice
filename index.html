@@ -1,0 +1,409 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>ASCII Monsoon Rice</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;700&display=swap">
+<style>
+:root {
+  --bg: #05080c;
+  --hud: #7f90a0;
+  --accent: #8ecbff;
+  --font-data: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  color-scheme: dark;
+}
+html, body { margin: 0; height: 100%; background: var(--bg); overflow: hidden; }
+[hidden] { display: none !important; }
+body { font-family: var(--font-data); color: var(--hud); }
+canvas { display: block; width: 100vw; height: 100vh; cursor: crosshair; }
+.hud { position: fixed; font-size: 12px; line-height: 1.45; pointer-events: none; white-space: pre; }
+#hud-bl { left: 16px; bottom: calc(16px + env(safe-area-inset-bottom, 0px)); }
+#hud-tr { right: 12px; top: 10px; color: var(--accent); text-align: right; }
+.nogl { position: fixed; inset: 0; display: grid; place-items: center; padding: 24px; text-align: center; color: #e8ebf5; }
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="ASCII monsoon rain over Thai rice terraces" role="img"></canvas>
+<div class="hud" id="hud-bl"></div>
+<div class="hud" id="hud-tr">Click strike · R rain · L lightning · Space pause · S screenshot</div>
+<div class="nogl" id="nogl" hidden>This piece needs WebGL, which this browser has turned off or does not support.</div>
+
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js" } }
+</script>
+<script type="module">
+import * as THREE from 'three';
+
+// SIM-START: shared with PythonASCIIMonsoonRiceTerminal (same seed, same layout, same physics).
+// Positions are fractions of the screen height (x is divided by the aspect to stay round).
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const SEED = 2028;
+const HORIZON = 0.42;            // where the hills meet the first terrace
+const NT = 6;                    // number of terraces
+const DROPS = 340;               // raindrops in heavy rain
+const DROPS_LIGHT = 90;          // raindrops in light rain
+const RAIN_VY = 1.15;            // screen heights per second
+const RAIN_VX = 0.14;            // wind slant
+const MAX_RIPPLES = 48;
+const RIPPLE_S = 1.1;
+const PALMS = [
+  { x: 0.1, y: 0.7, h: 0.34, lean: -0.05, ph: 0.4 },
+  { x: 0.16, y: 0.75, h: 0.27, lean: 0.04, ph: 2.1 },
+  { x: 0.91, y: 0.6, h: 0.23, lean: -0.03, ph: 4.0 },
+];
+const SALA = { x: 0.74, y: 0.66 };
+
+function makeScene() {
+  const r = mulberry32(SEED);
+  const clouds = [];
+  for (let i = 0; i < 7; i++) {
+    const puffs = [];
+    for (let j = 0; j < 6; j++) {
+      puffs.push({ dx: (j - 2.5) * 0.09 + (r() - 0.5) * 0.04, dy: (r() - 0.5) * 0.03, rx: 0.07 + r() * 0.06, ry: 0.035 + r() * 0.03 });
+    }
+    clouds.push({ x: r() * 1.4 - 0.2, y: 0.05 + r() * 0.2, sc: 0.9 + r() * 0.6, sp: 0.006 + r() * 0.014, puffs });
+  }
+  const hills = [
+    { base: HORIZON - 0.07, a1: 0.035, f1: 5 + r() * 2, p1: r() * 6.283, a2: 0.015, f2: 13 + r() * 4, p2: r() * 6.283, c: [70, 104, 112] },
+    { base: HORIZON - 0.02, a1: 0.03, f1: 3 + r() * 2, p1: r() * 6.283, a2: 0.012, f2: 11 + r() * 4, p2: r() * 6.283, c: [44, 110, 72] },
+  ];
+  const terraces = [];
+  for (let i = 0; i < NT; i++) {
+    const k = i / NT;
+    const tufts = [];
+    for (let j = 0; j < 30 + i * 16; j++) tufts.push({ x: r(), d: r(), ph: r() * 6.283 });
+    terraces.push({ y0: HORIZON + 0.02 + (1 - HORIZON - 0.02) * Math.pow(k, 1.5), amp: 0.004 + 0.016 * k, fr: 4 + r() * 5, ph: r() * 6.283, tufts });
+  }
+  const drops = [];
+  for (let i = 0; i < DROPS; i++) {
+    drops.push({ x: r() * 1.3 - 0.2, y: r() * 1.1, g: HORIZON + 0.04 + r() * (0.96 - HORIZON), s: 0.8 + r() * 0.4 });
+  }
+  return { r, clouds, hills, terraces, drops, ripples: [], bolt: null, heavy: true, flash: 0, nextBolt: 3.5, strikes: 0 };
+}
+// A lightning bolt from the cloud base down into the paddies, with one fork.
+function strike(sc, cx) {
+  const r = sc.r;
+  const rx = 0.15 + r() * 0.7;
+  let x = cx === undefined ? rx : cx;
+  const yEnd = HORIZON + 0.02 + r() * 0.1;
+  const n = 14;
+  const pts = [];
+  for (let i = 0; i <= n; i++) {
+    pts.push([x, 0.1 + ((yEnd - 0.1) * i) / n]);
+    x += (r() - 0.5) * 0.05;
+  }
+  const dir = r() < 0.5 ? -1 : 1;
+  const fork = [];
+  for (let i = 1; i <= 5; i++) fork.push([pts[6][0] + dir * i * 0.02 + (r() - 0.5) * 0.02, pts[6][1] + i * 0.025]);
+  sc.bolt = { pts, fork, life: 0.35, again: true };
+  sc.flash = 1;
+  sc.strikes++;
+}
+function stepScene(sc, dt, aspect) {
+  const r = sc.r;
+  sc.flash = Math.max(0, sc.flash - dt * 3);
+  sc.nextBolt -= dt;
+  if (sc.nextBolt <= 0) {
+    strike(sc);
+    sc.nextBolt = sc.heavy ? 5 + r() * 7 : 11 + r() * 14;
+  }
+  if (sc.bolt) {
+    sc.bolt.life -= dt;
+    if (sc.bolt.again && sc.bolt.life < 0.22) { sc.flash = Math.max(sc.flash, 0.7); sc.bolt.again = false; }
+    if (sc.bolt.life <= 0) sc.bolt = null;
+  }
+  for (const c of sc.clouds) {
+    c.x += (c.sp * dt) / aspect;
+    if (c.x > 1.3) c.x = -0.3;
+  }
+  const n = sc.heavy ? DROPS : DROPS_LIGHT;
+  for (let i = 0; i < n; i++) {
+    const d = sc.drops[i];
+    d.y += RAIN_VY * d.s * dt;
+    d.x += (RAIN_VX * d.s * dt) / aspect;
+    if (d.y >= d.g) {
+      if (sc.ripples.length < MAX_RIPPLES && r() < 0.5) sc.ripples.push({ x: d.x, y: d.g, age: 0 });
+      d.y = -r() * 0.3;
+      d.x = r() * 1.3 - 0.2;
+      d.g = HORIZON + 0.04 + r() * (0.96 - HORIZON);
+    }
+  }
+  for (const p of sc.ripples) p.age += dt;
+  sc.ripples = sc.ripples.filter((p) => p.age < RIPPLE_S);
+}
+function shade(c, k) {
+  return [Math.min(255, c[0] * k), Math.min(255, c[1] * k), Math.min(255, c[2] * k)];
+}
+// Sky colour from the top (k = 0) to the horizon (k = 1); f is the lightning flash.
+function skyColor(k, f) {
+  const l = 110 * f * (0.5 + 0.5 * k);
+  return [Math.min(255, 6 + 30 * k + l), Math.min(255, 9 + 36 * k + l), Math.min(255, 18 + 40 * k + l * 1.05)];
+}
+function edge(tr, u) {
+  return tr.y0 + tr.amp * Math.sin(u * tr.fr + tr.ph);
+}
+function drawLine(g, x0, y0, x1, y1, w, c) {
+  const n = Math.max(1, Math.ceil(Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0))));
+  for (let i = 0; i <= n; i++) g.rect(x0 + ((x1 - x0) * i) / n, y0 + ((y1 - y0) * i) / n, w, w, c);
+}
+// Draws one frame through g.rect(x, y, w, h, [r, g, b]) on a W x H surface of square pixels.
+function drawScene(g, W, H, sc, t) {
+  const f = sc.flash;
+  const amb = 0.85 + 0.5 * f;
+  const hz = Math.round(H * HORIZON);
+  for (let y = 0; y < hz; y += 2) g.rect(0, y, W, 2, skyColor(y / hz, f));
+  // Clouds: stacks of puffs, light on top and dark underneath.
+  for (const c of sc.clouds) {
+    for (const p of c.puffs) {
+      const cx = c.x * W + p.dx * c.sc * H, cy = c.y * H + p.dy * c.sc * H;
+      const rx = p.rx * c.sc * H, ry = p.ry * c.sc * H;
+      for (let dy = -ry; dy <= ry; dy += 1) {
+        const half = rx * Math.sqrt(1 - (dy / ry) * (dy / ry));
+        const k = (dy + ry) / (2 * ry);
+        const l = 100 * f * (1 - 0.5 * k);
+        g.rect(cx - half, cy + dy, 2 * half, 1, [Math.min(255, 96 - 62 * k + l), Math.min(255, 106 - 66 * k + l), Math.min(255, 128 - 72 * k + l * 1.05)]);
+      }
+    }
+  }
+  // Hills in the haze.
+  for (const h of sc.hills) {
+    for (let x = 0; x < W; x++) {
+      const u = x / W;
+      const top = (h.base + h.a1 * Math.sin(u * h.f1 + h.p1) + h.a2 * Math.sin(u * h.f2 + h.p2)) * H;
+      g.rect(x, top, 1, (HORIZON + 0.07) * H - top, shade(h.c, amb));
+    }
+  }
+  // Terraces, far to near: a green bund on the edge, sky-coloured water below, seedlings in rows.
+  const sky = skyColor(0.92, f);
+  for (let i = 0; i < NT; i++) {
+    const tr = sc.terraces[i], nx = i + 1 < NT ? sc.terraces[i + 1] : null;
+    const bund = Math.max(1, Math.round(H * 0.006 * (1 + i * 0.4)));
+    const bundC = shade([120, 200, 80], amb * (0.8 + 0.1 * i));
+    for (let x = 0; x < W; x += 2) {
+      const e = edge(tr, (x + 1) / W) * H;
+      const en = nx ? edge(nx, (x + 1) / W) * H : H;
+      const bh = (en - e) / 3;
+      for (let s = 0; s < 3; s++) {
+        g.rect(x, e + bh * s, 2, bh + 1, shade([sky[0] * 0.5, sky[1] * 0.65, sky[2] * 0.7], (1 - 0.15 * s) * (1 + 0.25 * Math.sin(t * 1.6 + x * 0.35 + s * 2.1 + i * 1.7))));
+      }
+      g.rect(x, e + bund, 2, 1, shade([sky[0] * 0.5, sky[1] * 0.65, sky[2] * 0.7], 0.4));
+      g.rect(x, e, 2, bund, bundC);
+    }
+    const th = Math.max(1, Math.round(H * (0.012 + 0.006 * i)));
+    const tw = i > 2 ? 2 : 1;
+    for (const tf of tr.tufts) {
+      const e = edge(tr, tf.x) * H;
+      const en = nx ? edge(nx, tf.x) * H : H;
+      const yy = e + bund + tf.d * Math.max(0, en - e - bund - th);
+      const sway = Math.sin(t * 1.8 + tf.ph + tf.x * 6) * 0.6;
+      g.rect(tf.x * W + sway, yy, tw, th, shade(tf.ph > 3 ? [150, 230, 90] : [60, 170 + 10 * i, 70], amb * (0.85 + 0.1 * i)));
+    }
+  }
+  // Ripples where the drops land.
+  for (const p of sc.ripples) {
+    const a = p.age / RIPPLE_S;
+    const rad = a * 0.03 * H;
+    for (let j = 0; j < 14; j++) {
+      const ang = (j / 14) * 6.283;
+      g.rect(p.x * W + Math.cos(ang) * rad, p.y * H + Math.sin(ang) * rad * 0.4, 1, 1, shade([220, 235, 250], (1 - a) * amb));
+    }
+  }
+  // Sala hut: thatched roof on four posts, a warm lamp inside.
+  {
+    const cx = SALA.x * W, fl = SALA.y * H;
+    const rb = fl - 0.08 * H, rh = Math.max(3, Math.round(0.09 * H));
+    for (let i = 0; i < rh; i++) {
+      const half = (0.11 * H * (i + 1)) / rh;
+      g.rect(cx - half, rb - rh + i, 2 * half, 1, shade(i < 2 ? [230, 180, 100] : [190, 140, 72], amb));
+    }
+    const pw = Math.max(1, Math.round(0.008 * H));
+    for (const ox of [-0.08, -0.027, 0.027, 0.08]) g.rect(cx + ox * H, rb, pw, 0.08 * H, shade([150, 110, 64], amb));
+    g.rect(cx - 0.09 * H, fl, 0.18 * H, Math.max(1, Math.round(0.008 * H)), shade([170, 120, 70], amb));
+    const lamp = 0.8 + 0.2 * Math.sin(t * 7);
+    g.rect(cx - 1, rb + 0.03 * H, 3, 3, [255 * lamp, 190 * lamp, 90 * lamp]);
+  }
+  // Palms leaning in the wind.
+  for (const p of PALMS) {
+    const bx = p.x * W, by = p.y * H, h = p.h * H;
+    const sway = Math.sin(t * 0.9 + p.ph) * 0.02 * H;
+    const tw = Math.max(2, Math.round(0.018 * H));
+    const n = 24;
+    let tx = bx, ty = by;
+    for (let k = 0; k <= n; k++) {
+      const u = k / n;
+      tx = bx + p.lean * H * u + sway * u * u;
+      ty = by - h * u;
+      g.rect(tx, ty, tw, 3, shade([160, 120, 76], amb));
+    }
+    const L = 0.16 * H, lw = Math.max(1, Math.round(0.011 * H));
+    for (let j = 0; j < 7; j++) {
+      const a = -3.3 + j * 0.58 + Math.sin(t * 1.3 + p.ph + j) * 0.08;
+      let px = tx, py = ty;
+      for (let s = 1; s <= 8; s++) {
+        const d = (L * s) / 8;
+        const fx = tx + Math.cos(a) * d, fy = ty + Math.sin(a) * d + 0.6 * (s / 8) * (s / 8) * L;
+        drawLine(g, px, py, fx, fy, lw, shade([70, 200, 100], amb * (1 - 0.3 * (s / 8))));
+        px = fx; py = fy;
+      }
+    }
+  }
+  // Lightning.
+  if (sc.bolt) {
+    const bw = Math.max(2, Math.round(0.006 * H));
+    for (const pts of [sc.bolt.pts, sc.bolt.fork]) {
+      for (let i = 1; i < pts.length; i++) {
+        drawLine(g, pts[i - 1][0] * W, pts[i - 1][1] * H, pts[i][0] * W, pts[i][1] * H, bw, [235, 240, 255]);
+      }
+    }
+  }
+  // Rain streaks, slanted with the wind.
+  const n = sc.heavy ? DROPS : DROPS_LIGHT;
+  const len = Math.max(2, Math.round(H * 0.05));
+  for (let i = 0; i < n; i++) {
+    const d = sc.drops[i];
+    for (let k = 0; k < len; k++) {
+      const y = d.y * H - k;
+      if (y < 0) break;
+      g.rect(d.x * W - k * (RAIN_VX / RAIN_VY), y, 1, 1, shade([200, 225, 245], (0.75 + 0.4 * f) * (1 - (0.7 * k) / len)));
+    }
+  }
+}
+// SIM-END
+
+// ---------- renderer + ASCII pass ----------
+const RAMP = ' .,:-~=+*vxo%#&W@';
+const CELL = 6;
+THREE.ColorManagement.enabled = false;
+const BG = new THREE.Color(0x05080c);
+const canvas = document.getElementById('c');
+let renderer;
+try {
+  renderer = new THREE.WebGLRenderer({ canvas, antialias: false });
+} catch (err) {
+  document.getElementById('nogl').hidden = false;
+  throw err;
+}
+renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
+
+const sceneCanvas = document.createElement('canvas');
+const sctx = sceneCanvas.getContext('2d');
+const sceneTex = new THREE.CanvasTexture(sceneCanvas);
+sceneTex.colorSpace = THREE.NoColorSpace;
+sceneTex.minFilter = sceneTex.magFilter = THREE.NearestFilter;
+sceneTex.generateMipmaps = false;
+
+const uniforms = {
+  uScene: { value: sceneTex }, uAtlas: { value: null }, uGrid: { value: new THREE.Vector2() },
+  uCell: { value: new THREE.Vector2() }, uCount: { value: RAMP.length }, uBg: { value: BG },
+};
+const asciiMat = new THREE.ShaderMaterial({
+  uniforms,
+  vertexShader: `void main(){ gl_Position = vec4(position.xy, 0.0, 1.0); }`,
+  fragmentShader: `
+    uniform sampler2D uScene, uAtlas; uniform vec2 uGrid, uCell; uniform float uCount; uniform vec3 uBg;
+    void main(){
+      vec2 cell = floor(gl_FragCoord.xy / uCell);
+      vec3 c = texture2D(uScene, (cell + 0.5) / uGrid).rgb;
+      float lum = max(max(c.r, c.g), c.b);
+      float idx = floor(clamp(pow(lum, 0.75) * 1.1, 0.0, 0.999) * uCount);
+      vec2 local = fract(gl_FragCoord.xy / uCell);
+      float g = texture2D(uAtlas, vec2((idx + local.x) / uCount, local.y)).a;
+      vec3 col = c / max(lum, 1e-3) * (0.45 + 0.75 * lum);
+      gl_FragColor = vec4(mix(uBg, col, g), 1.0);
+    }`,
+  depthTest: false, depthWrite: false,
+});
+const asciiScene = new THREE.Scene();
+asciiScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), asciiMat));
+const screenCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+function buildAtlas(cw, ch) {
+  const cv = document.createElement('canvas');
+  cv.width = cw * RAMP.length; cv.height = ch;
+  const ctx = cv.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.font = `bold ${Math.round(ch * 0.82)}px Menlo, Consolas, "DejaVu Sans Mono", monospace`;
+  [...RAMP].forEach((s, i) => ctx.fillText(s, i * cw + cw / 2, ch / 2 + 1));
+  const tex = new THREE.CanvasTexture(cv);
+  tex.minFilter = tex.magFilter = THREE.NearestFilter;
+  tex.generateMipmaps = false;
+  return tex;
+}
+
+let W = 1, H = 1;
+const g = {
+  rect(x, y, w, h, c) {
+    // Whole pixels only, the same rule as the terminal canvas, so thin lines stay sharp.
+    const x0 = Math.floor(x), y0 = Math.floor(y);
+    sctx.fillStyle = `rgb(${c[0] | 0},${c[1] | 0},${c[2] | 0})`;
+    sctx.fillRect(x0, y0, Math.max(x0 + 1, Math.floor(x + w)) - x0, Math.max(y0 + 1, Math.floor(y + h)) - y0);
+  },
+};
+function resize() {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const w = window.innerWidth, h = window.innerHeight;
+  renderer.setPixelRatio(dpr);
+  renderer.setSize(w, h, false);
+  const cw = Math.round(CELL * dpr), ch = Math.round(CELL * 1.75 * dpr);
+  const cols = Math.ceil((w * dpr) / cw), rows = Math.ceil((h * dpr) / ch);
+  // One pixel per cell across and 1.75 down, so a scene pixel is square on screen and thin lines (rain, palms) fill a cell.
+  W = cols; H = Math.round(rows * 1.75);
+  sceneCanvas.width = W; sceneCanvas.height = H;
+  sceneTex.dispose();
+  if (uniforms.uAtlas.value) uniforms.uAtlas.value.dispose();
+  uniforms.uAtlas.value = buildAtlas(cw, ch);
+  uniforms.uGrid.value.set(cols, rows);
+  uniforms.uCell.value.set(cw, ch);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------- loop ----------
+const sc = makeScene();
+const params = new URLSearchParams(location.search);
+if (params.get('rain') === 'light') sc.heavy = false;
+// ?t=N runs the storm N seconds ahead before the first frame (handy for screenshots).
+const warm = Math.min(60, Number(params.get('t')) || 0);
+for (let i = 0; i < warm * 30; i++) stepScene(sc, 1 / 30, W / H);
+if (params.has('strike')) strike(sc);
+const hud = document.getElementById('hud-bl');
+let paused = false, lastT = performance.now() / 1000, simT = warm;
+function frame() {
+  const t = performance.now() / 1000;
+  const dt = Math.min(0.05, t - lastT);
+  lastT = t;
+  if (!paused) { simT += dt; stepScene(sc, dt, W / H); }
+  drawScene(g, W, H, sc, simT);
+  sceneTex.needsUpdate = true;
+  renderer.render(asciiScene, screenCam);
+  hud.textContent = `${sc.strikes} strikes · ${sc.heavy ? 'heavy' : 'light'} rain${paused ? ' · paused' : ''}`;
+}
+renderer.setAnimationLoop(frame);
+
+function screenshot() {
+  frame();
+  const a = document.createElement('a');
+  a.download = `monsoon-rice-${Date.now()}.png`;
+  a.href = canvas.toDataURL('image/png');
+  a.click();
+}
+canvas.addEventListener('click', (e) => strike(sc, e.clientX / window.innerWidth));
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'r' || e.key === 'R') sc.heavy = !sc.heavy;
+  else if (e.key === 'l' || e.key === 'L') strike(sc);
+  else if (e.key === ' ') { e.preventDefault(); paused = !paused; }
+  else if (e.key === 's' || e.key === 'S') screenshot();
+});
+</script>
+</body>
+</html>
