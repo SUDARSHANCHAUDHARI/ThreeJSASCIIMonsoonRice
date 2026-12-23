@@ -49,3 +49,6 @@ _RepoMem/
 # Python caches
 __pycache__/
 *.pyc
+
+# Vendor files fetched for the Node checks
+checks/vendor/
